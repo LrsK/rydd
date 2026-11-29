@@ -5,7 +5,6 @@ use std::path::Path;
 use std::path::PathBuf;
 
 struct CleaningOptions {
-    starting_path: Option<PathBuf>,
     replacers: Vec<(String, String)>,
     trim_whitespace: bool,
     dry_run: bool,
@@ -16,7 +15,6 @@ struct CleaningOptions {
 impl Default for CleaningOptions {
     fn default() -> Self {
         CleaningOptions {
-            starting_path: None,
             replacers: vec![(String::from(" "), String::from("."))],
             trim_whitespace: true,
             dry_run: true,
@@ -48,9 +46,9 @@ fn clean_name(name: &str, opts: &CleaningOptions) -> Option<PathBuf> {
     Some(PathBuf::from(clean_str))
 }
 
-fn get_cleaning_options(args: env::Args) -> Result<CleaningOptions, String> {
+fn get_cleaning_options(args: env::Args) -> Result<(PathBuf, CleaningOptions), String> {
     let mut opts = CleaningOptions::default();
-
+    let mut path = None;
     let mut args = args.skip(1).peekable();
 
     while let Some(arg) = args.next() {
@@ -83,66 +81,50 @@ fn get_cleaning_options(args: env::Args) -> Result<CleaningOptions, String> {
                     Ok(p) => p,
                     Err(_) => return Err("invalid path provided".to_string()),
                 };
-                opts.starting_path = Some(PathBuf::from(arg));
+                path = Some(PathBuf::from(arg));
             }
-            _ => {}
+            other => {
+                return Err(format!("Unexpected argument: {other:?}"));
+            }
         }
     }
 
-    if opts.starting_path.is_none() {
-        return Err("invalid path provided".to_string());
-    }
+    let path = path.ok_or("invalid path provided")?;
 
-    Ok(opts)
+    Ok((path, opts))
 }
 
-fn rename_last_path_component(path: &Path, opts: &CleaningOptions) {
-    match fs::symlink_metadata(path) {
-        Ok(m) => m,
-        Err(e) => {
-            eprintln!("can't read {:?}: {}", path, e);
-            std::process::exit(1);
-        }
-    };
+fn rename_last_path_component(path: &Path, opts: &CleaningOptions) -> Result<(), String> {
+    fs::symlink_metadata(path).map_err(|e| format!("can't read {:?}: {}", path, e))?;
 
-    let Some(os_path_str_ending) = path.file_name() else {
-        eprintln!("invalid path {:?}", path);
-        std::process::exit(1);
-    };
+    let os_path_str_ending = path.file_name().ok_or(format!("invalid path {:?}", path))?;
 
-    let Some(path_str_ending) = os_path_str_ending.to_str() else {
-        eprintln!("invalid path {:?}", path);
-        std::process::exit(1);
-    };
+    let path_str_ending = os_path_str_ending
+        .to_str()
+        .ok_or(format!("invalid path {:?}", path))?;
 
     // Clean the last part of the path only
     let Some(clean_path_end) = clean_name(path_str_ending, opts) else {
-        return;
+        return Ok(());
     };
+
     let new_path = path.with_file_name(&clean_path_end);
 
-    match fs::symlink_metadata(&new_path) {
-        Ok(_) => {
-            // This should not happen, the new path already exists.
-            eprintln!("could not rename {path:?} to {new_path:?}: new name already exists");
-            std::process::exit(1);
-        }
-        Err(_) => (),
-    };
+    if fs::symlink_metadata(&new_path).is_ok() {
+        return Err(format!(
+            "could not rename {:?} to {:?}: new name already exists",
+            path, new_path
+        ));
+    }
 
     if opts.dry_run {
         println!("DRY RUN: renamed {path:?} to {new_path:?}");
     } else {
-        match fs::rename(path, &new_path) {
-            Ok(()) => {
-                println!("renamed {path:?} to {new_path:?}");
-            }
-            Err(e) => {
-                eprintln!("could not rename '{path:?}': {e}");
-                std::process::exit(1);
-            }
-        }
+        fs::rename(path, &new_path)
+            .map_err(|e| format!("could not rename {:?} to {:?}: {:?}", path, new_path, e))?;
+        println!("renamed {path:?} to {new_path:?}");
     }
+    Ok(())
 }
 
 fn find_all_files(path: &PathBuf, _opts: &CleaningOptions) -> Result<Vec<PathBuf>, String> {
@@ -186,16 +168,12 @@ fn find_all_files(path: &PathBuf, _opts: &CleaningOptions) -> Result<Vec<PathBuf
 }
 
 fn main() -> Result<(), String> {
-    let opts = get_cleaning_options(env::args())?;
+    let (path, opts) = get_cleaning_options(env::args())?;
 
-    let Some(starting_path) = opts.starting_path.clone() else {
-        return Err("missing path".to_string());
-    };
-
-    let mut files = find_all_files(&starting_path, &opts).map_err(|e| format!("error: {}", e))?;
+    let mut files = find_all_files(&path, &opts).map_err(|e| format!("error: {}", e))?;
     files.sort_by_key(|file| Reverse(file.components().count()));
     for file in files {
-        rename_last_path_component(&file, &opts);
+        let _ = rename_last_path_component(&file, &opts)?;
     }
 
     Ok(())
