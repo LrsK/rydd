@@ -3,9 +3,45 @@ use std::env;
 use std::fs;
 use std::path::Path;
 use std::path::PathBuf;
+use std::str::FromStr;
+
+use crate::RyddErr::InvalidArgumentMissingFrom;
+
+enum Outcomes {
+    Help(String),
+    PrintDryRun(String),
+    PrintNormal(String),
+}
+
+struct Replacer {
+    from: String,
+    to: String,
+}
+
+enum RyddErr {
+    InvalidArgument(String),
+    InvalidArgumentMissingFrom(String),
+}
+
+impl FromStr for Replacer {
+    type Err = RyddErr;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let (from, to) = s
+            .split_once("/")
+            .ok_or(RyddErr::InvalidArgument("replacer need a / delimiter".to_string()))?;
+
+        if from.is_empty() {
+            return Err(InvalidArgumentMissingFrom("invalid argument value for replace".to_string()));
+
+        }
+
+        Ok(Replacer{from: from.to_string(), to: to.to_string()})
+    }
+}
 
 struct CleaningOptions {
-    replacers: Vec<(String, String)>,
+    replacers: Vec<Replacer>,
     trim_whitespace: bool,
     dry_run: bool,
     //lowercase_ext: bool,
@@ -15,7 +51,7 @@ struct CleaningOptions {
 impl Default for CleaningOptions {
     fn default() -> Self {
         CleaningOptions {
-            replacers: vec![(String::from(" "), String::from("."))],
+            replacers: vec![Replacer{ from: " ".to_string(), to: ".".to_string() }],
             trim_whitespace: true,
             dry_run: true,
             //lowercase_ext: false,
@@ -35,8 +71,8 @@ fn clean_name(name: &str, opts: &CleaningOptions) -> Option<PathBuf> {
         clean_str = clean_str.trim().to_string();
     }
     if !opts.replacers.is_empty() {
-        for (from, to) in &opts.replacers {
-            clean_str = clean_str.replace(from, to);
+        for replacer in &opts.replacers {
+            clean_str = clean_str.replace(&replacer.from, &replacer.to);
         }
     }
     if clean_str == name {
@@ -46,7 +82,7 @@ fn clean_name(name: &str, opts: &CleaningOptions) -> Option<PathBuf> {
     Some(PathBuf::from(clean_str))
 }
 
-fn get_cleaning_options(args: env::Args) -> Result<(PathBuf, CleaningOptions), String> {
+fn get_cleaning_options(args: env::Args) -> Result<(PathBuf, CleaningOptions), RyddErr> {
     let mut opts = CleaningOptions::default();
     let mut path = None;
     let mut args = args.skip(1).peekable();
@@ -55,17 +91,9 @@ fn get_cleaning_options(args: env::Args) -> Result<(PathBuf, CleaningOptions), S
         match arg.as_str() {
             // Get any replacement rules
             "-r" | "--replace" => {
-                let replacers = args.next().ok_or("invalid argument value for replace")?;
-
-                let (from, to) = replacers
-                    .split_once("/")
-                    .ok_or("invalid argument value for replace")?;
-
-                if from.is_empty() {
-                    return Err("invalid argument value for replace".to_string());
-                }
-
-                opts.replacers.push((from.to_string(), to.to_string()));
+                let replacer_arg = args.next().ok_or(RyddErr::InvalidArgument("invalid argument value for replace".to_string()))?;
+                let replacer = Replacer::from_str(&replacer_arg)?;
+                opts.replacers.push(replacer);
             }
             // Execute, not dry run
             "-x" | "--execute" => {
@@ -73,18 +101,18 @@ fn get_cleaning_options(args: env::Args) -> Result<(PathBuf, CleaningOptions), S
                 opts.dry_run = false;
             }
             "-h" | "--help" => {
-                return Err("Usage: rydd <file or directory you want to clean>".to_string());
+                return RyddErr::from_str("Usage: rydd <file or directory you want to clean>".to_string());
             }
             // Get the path to start cleaning from, should be last
             _ if args.peek().is_none() => {
                 match fs::symlink_metadata(&arg) {
                     Ok(p) => p,
-                    Err(_) => return Err("invalid path provided".to_string()),
+                    Err(_) => return RyddErr("invalid path provided".to_string()),
                 };
                 path = Some(PathBuf::from(arg));
             }
             other => {
-                return Err(format!("Unexpected argument: {other:?}"));
+                return RyddErr(format!("Unexpected argument: {other:?}"));
             }
         }
     }
