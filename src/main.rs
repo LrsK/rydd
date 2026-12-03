@@ -15,16 +15,19 @@ enum Argument {
     Path(PathBuf),
 }
 
-impl FromStr for Argument {
-    type Err = ConfigErr;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s {
-            "-r" | "--replace" => Ok(Argument::Replace(String::new())),
+impl Argument {
+    fn parse(arg: &str, rest: &mut impl Iterator<Item = String>) -> Result<Self, ConfigErr> {
+        match arg {
+            "-r" | "--replace" => {
+                let replacer_arg = rest.next().ok_or(ConfigErr::InvalidArgument(
+                    "invalid value for replace".to_string(),
+                ))?;
+                Ok(Argument::Replace(replacer_arg))
+            }
             "-x" | "--execute" => Ok(Argument::Execute),
             "-l" | "--lowercase-ext" => Ok(Argument::LowercaseExt),
             "-h" | "--help" => Ok(Argument::Help),
-            _ => Ok(Argument::Path(PathBuf::from(s))),
+            _ => Ok(Argument::Path(PathBuf::from(arg))),
         }
     }
 }
@@ -181,17 +184,13 @@ fn clean_name(name: &str, opts: &CleaningOptions) -> Option<PathBuf> {
 fn get_cleaning_options(args: env::Args) -> Result<(PathBuf, CleaningOptions), ConfigErr> {
     let mut opts = CleaningOptions::default();
     let mut path = None;
-    let mut args = args.skip(1).peekable();
+    let mut args = args.skip(1);
 
     while let Some(arg) = args.next() {
-        match Argument::from_str(arg.as_str()) {
+        match Argument::parse(&arg, &mut args) {
             // Get any replacement rules
-            Ok(Argument::Replace(replacer_arg)) => {
-                let replacer_arg = args.next().ok_or(ConfigErr::InvalidArgument(
-                    "invalid value for replace".to_string(),
-                ))?;
-                let replacer = Replacer::from_str(&replacer_arg)?;
-                opts.replacers.push(replacer);
+            Ok(Argument::Replace(arg)) => {
+                opts.replacers.push(Replacer::from_str(&arg)?);
             }
             // Execute, not dry run
             Ok(Argument::Execute) => {
@@ -208,14 +207,6 @@ fn get_cleaning_options(args: env::Args) -> Result<(PathBuf, CleaningOptions), C
             }
             // Get the path to start cleaning from, should be last
             Ok(Argument::Path(arg)) => {
-                match fs::symlink_metadata(&arg) {
-                    Ok(p) => p,
-                    Err(_) => {
-                        return Err(ConfigErr::InvalidArgument(
-                            "invalid path provided".to_string(),
-                        ));
-                    }
-                };
                 path = Some(PathBuf::from(arg));
             }
             Err(_) => {
