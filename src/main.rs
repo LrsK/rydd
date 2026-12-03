@@ -3,14 +3,54 @@ use std::env;
 use std::error::Error;
 use std::fmt::Display;
 use std::fs;
+use std::io;
 use std::path::Path;
 use std::path::PathBuf;
 use std::str::FromStr;
+
+enum ArgParseOutcomes {
+    ParsedArgs(PathBuf, CleaningOptions),
+    QuitAndPrintUsage,
+}
+
+fn print_usage() {
+    std::println!(
+        "
+Usage: rydd [options] file-or-directory-to-renaming-from
+
+Options:
+
+    -r  | --replace        A pattern in the files and directories you want to replace.
+                           The replace argument has the form <from>/<to>. The from
+                           field must be filled out. By default the program will replace
+                           spaces \" \" with periods \".\".
+
+    -x  | --execute        Put the desired changes into effect. Without this flag,
+                           the result will only be printed to the screen without
+                           changing anything.
+
+    -le | --lowercase-ext  If any files or directories are found with extensions that
+                           are capitalised, the extension will be lowercased.
+
+    -nt | --no-trim        Trimming whitespace from the files and directories is default
+                           behaviour, setting this flags turns that off.
+
+    -h  | --help           Print this usage message.    
+
+
+    These are not yet implemented:
+
+    -l  | --lowercase      Lowercase all files and directories in the path.
+
+"
+    );
+}
 
 enum Argument {
     Replace(String),
     Execute,
     LowercaseExt,
+    NoTrim,
     Help,
     Path(PathBuf),
 }
@@ -25,8 +65,13 @@ impl Argument {
                 Ok(Argument::Replace(replacer_arg))
             }
             "-x" | "--execute" => Ok(Argument::Execute),
-            "-l" | "--lowercase-ext" => Ok(Argument::LowercaseExt),
+            "-le" | "--lowercase-ext" => Ok(Argument::LowercaseExt),
+            "-nt" | "--no-trim" => Ok(Argument::NoTrim),
             "-h" | "--help" => Ok(Argument::Help),
+            arg if arg.starts_with('-') => Err(ConfigErr::InvalidArgument(format!(
+                "unknown option {}",
+                arg
+            ))),
             _ => Ok(Argument::Path(PathBuf::from(arg))),
         }
     }
@@ -51,13 +96,17 @@ impl Error for ConfigErr {}
 
 #[derive(Debug)]
 enum FileErr {
-    InvalidPath(String),
+    IoError(String),
+    CantRead(PathBuf, io::Error),
+    InvalidPath(PathBuf),
 }
 
 impl Display for FileErr {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            FileErr::InvalidPath(msg) => write!(f, "Invalid path: {}", msg),
+            FileErr::IoError(msg) => write!(f, "IO error: {}", msg),
+            FileErr::CantRead(path, err) => write!(f, "Can't read {:?}: {}", path, err),
+            FileErr::InvalidPath(path) => write!(f, "Invalid path: {:?}", path),
         }
     }
 }
@@ -65,37 +114,39 @@ impl Display for FileErr {
 impl Error for FileErr {}
 
 #[derive(Debug)]
-enum RyddError {
+enum RyddErr {
     Config(ConfigErr),
     File(FileErr),
     Io(std::io::Error),
 }
 
-impl Display for RyddError {
+impl Display for RyddErr {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            RyddError::Config(err) => write!(f, "Config error: {}", err),
-            RyddError::File(err) => write!(f, "File error: {}", err),
-            RyddError::Io(err) => write!(f, "I/O error: {}", err),
+            RyddErr::Config(err) => write!(f, "Config error: {}", err),
+            RyddErr::File(err) => write!(f, "File error: {}", err),
+            RyddErr::Io(err) => write!(f, "I/O error: {}", err),
         }
     }
 }
 
-impl From<ConfigErr> for RyddError {
+impl Error for RyddErr {}
+
+impl From<ConfigErr> for RyddErr {
     fn from(err: ConfigErr) -> Self {
-        RyddError::Config(err)
+        RyddErr::Config(err)
     }
 }
 
-impl From<FileErr> for RyddError {
+impl From<FileErr> for RyddErr {
     fn from(err: FileErr) -> Self {
-        RyddError::File(err)
+        RyddErr::File(err)
     }
 }
 
-impl From<std::io::Error> for RyddError {
+impl From<std::io::Error> for RyddErr {
     fn from(err: std::io::Error) -> Self {
-        RyddError::Io(err)
+        RyddErr::Io(err)
     }
 }
 
@@ -109,7 +160,7 @@ impl FromStr for Replacer {
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         let (from, to) = s.split_once("/").ok_or(ConfigErr::InvalidArgument(
-            "replacer need a / delimiter".to_string(),
+            "replacer needs a / delimiter".to_string(),
         ))?;
 
         if from.is_empty() {
@@ -158,18 +209,21 @@ fn clean_name(name: &str, opts: &CleaningOptions) -> Option<PathBuf> {
         clean_str = clean_str.trim().to_string();
     }
 
+    // Lowercase the extension if the option is set
+    if opts.lowercase_ext
+        && let Some(pos) = clean_str.rfind('.')
+    {
+        let (base, ext) = clean_str.split_at(pos);
+        if !base.is_empty() {
+            // to handle the case where this is a hidden file
+            clean_str = format!("{}{}", base, ext.to_lowercase());
+        }
+    }
+
     // Apply any replacement rules
     if !opts.replacers.is_empty() {
         for replacer in &opts.replacers {
             clean_str = clean_str.replace(&replacer.from, &replacer.to);
-        }
-    }
-
-    // Lowercase the extension if the option is set
-    if opts.lowercase_ext {
-        if let Some(pos) = clean_str.rfind('.') {
-            let (base, ext) = clean_str.split_at(pos);
-            clean_str = format!("{}{}", base, ext.to_lowercase());
         }
     }
 
@@ -181,39 +235,37 @@ fn clean_name(name: &str, opts: &CleaningOptions) -> Option<PathBuf> {
     Some(PathBuf::from(clean_str))
 }
 
-fn get_cleaning_options(args: env::Args) -> Result<(PathBuf, CleaningOptions), ConfigErr> {
+fn get_cleaning_options(args: env::Args) -> Result<ArgParseOutcomes, RyddErr> {
     let mut opts = CleaningOptions::default();
     let mut path = None;
     let mut args = args.skip(1);
 
     while let Some(arg) = args.next() {
-        match Argument::parse(&arg, &mut args) {
+        match Argument::parse(&arg, &mut args)? {
             // Get any replacement rules
-            Ok(Argument::Replace(arg)) => {
+            Argument::Replace(arg) => {
                 opts.replacers.push(Replacer::from_str(&arg)?);
             }
             // Execute, not dry run
-            Ok(Argument::Execute) => {
+            Argument::Execute => {
                 // turn off dry run
                 opts.dry_run = false;
             }
-            Ok(Argument::LowercaseExt) => {
+            Argument::LowercaseExt => {
                 opts.lowercase_ext = true;
             }
-            Ok(Argument::Help) => {
-                return Err(ConfigErr::InvalidArgument(
-                    "Usage: rydd <file or directory you want to clean>".to_string(),
-                ));
+            Argument::NoTrim => {
+                opts.trim_whitespace = false;
+            }
+            Argument::Help => {
+                return Ok(ArgParseOutcomes::QuitAndPrintUsage);
             }
             // Get the path to start cleaning from, should be last
-            Ok(Argument::Path(arg)) => {
-                path = Some(PathBuf::from(arg));
-            }
-            Err(_) => {
-                return Err(ConfigErr::InvalidArgument(format!(
-                    "invalid argument provided: {}",
-                    arg
-                )));
+            Argument::Path(arg) => {
+                if arg == Path::new(".") || arg == Path::new("..") {
+                    return Err(ConfigErr::InvalidArgument("can't rename current directory".to_string()).into())
+                }
+                path = Some(arg);
             }
         }
     }
@@ -222,25 +274,18 @@ fn get_cleaning_options(args: env::Args) -> Result<(PathBuf, CleaningOptions), C
         "invalid path provided".to_string(),
     ))?;
 
-    Ok((path, opts))
+    Ok(ArgParseOutcomes::ParsedArgs(path, opts))
 }
 
-fn rename_last_path_component(path: &Path, opts: &CleaningOptions) -> Result<(), RyddError> {
-    fs::symlink_metadata(path).map_err(|e| {
-        FileErr::InvalidPath(format!("could not get metadata for {:?}: {}", path, e))
-    })?;
+fn rename_last_path_component(path: &Path, opts: &CleaningOptions) -> Result<(), RyddErr> {
+    fs::symlink_metadata(path).map_err(|e| FileErr::CantRead(PathBuf::from(path), e))?;
 
-    let os_path_str_ending = path.file_name().ok_or(FileErr::InvalidPath(format!(
-        "could not get file name for {:?}",
-        path
-    )))?;
+    let os_path_str_ending = path
+        .file_name()
+        .ok_or(FileErr::InvalidPath(PathBuf::from(path)))?;
 
     let Some(path_str_ending) = os_path_str_ending.to_str() else {
-        return Err(FileErr::InvalidPath(format!(
-            "could not convert file name to string for {:?}",
-            path
-        ))
-        .into());
+        return Err(FileErr::InvalidPath(PathBuf::from(path)).into());
     };
 
     // Clean the last part of the path only
@@ -251,7 +296,7 @@ fn rename_last_path_component(path: &Path, opts: &CleaningOptions) -> Result<(),
     let new_path = path.with_file_name(&clean_path_end);
 
     if fs::symlink_metadata(&new_path).is_ok() {
-        return Err(FileErr::InvalidPath(format!(
+        return Err(FileErr::IoError(format!(
             "could not rename {:?} to {:?}: new name already exists",
             path, new_path
         ))
@@ -267,12 +312,11 @@ fn rename_last_path_component(path: &Path, opts: &CleaningOptions) -> Result<(),
     Ok(())
 }
 
-fn find_all_files(path: &PathBuf, _opts: &CleaningOptions) -> Result<Vec<PathBuf>, RyddError> {
+fn find_all_files(path: &PathBuf, _opts: &CleaningOptions) -> Result<Vec<PathBuf>, RyddErr> {
     let mut files: Vec<PathBuf> = Vec::new();
 
-    let starting_metadata = fs::symlink_metadata(path).map_err(|e| {
-        FileErr::InvalidPath(format!("could not get metadata for {:?}: {}", path, e))
-    })?;
+    let starting_metadata =
+        fs::symlink_metadata(path).map_err(|e| FileErr::CantRead(PathBuf::from(path), e))?;
 
     if starting_metadata.is_file() {
         files.push(path.clone());
@@ -282,22 +326,20 @@ fn find_all_files(path: &PathBuf, _opts: &CleaningOptions) -> Result<Vec<PathBuf
     if starting_metadata.is_dir() {
         files.push(path.clone());
         // find all files in all dirs
-        for entry in fs::read_dir(path).map_err(|e| {
-            FileErr::InvalidPath(format!("could not read directory {:?}: {}", path, e))
-        })? {
+        for entry in fs::read_dir(path)
+            .map_err(|e| FileErr::IoError(format!("could not read directory {:?}: {}", path, e)))?
+        {
             match entry {
                 Ok(entry) => {
                     let discovered_path = entry.path();
-                    if discovered_path.is_file() {
-                        files.push(discovered_path.clone());
-                    }
-                    if discovered_path.is_dir() {
-                        files.extend(find_all_files(&discovered_path, _opts)?);
+                    if discovered_path.is_dir() && !discovered_path.is_symlink() {
+                        files.extend(find_all_files(&discovered_path, _opts)?)
+                    } else {
+                        files.push(discovered_path.clone())
                     }
                 }
-                Err(e) => {
-                    eprintln!("can't read {:?}: {}", path, e);
-                    std::process::exit(1);
+                Err(err) => {
+                    return Err(FileErr::CantRead(PathBuf::from(path), err).into());
                 }
             }
         }
@@ -306,15 +348,18 @@ fn find_all_files(path: &PathBuf, _opts: &CleaningOptions) -> Result<Vec<PathBuf
     Ok(files)
 }
 
-fn run() -> Result<(), RyddError> {
-    let (path, opts) = get_cleaning_options(env::args())?;
+fn run() -> Result<(), RyddErr> {
+    match get_cleaning_options(env::args())? {
+        ArgParseOutcomes::ParsedArgs(path, opts) => {
+            let mut files = find_all_files(&path, &opts)?;
 
-    let mut files = find_all_files(&path, &opts)?;
+            files.sort_by_key(|file| Reverse(file.components().count()));
 
-    files.sort_by_key(|file| Reverse(file.components().count()));
-
-    for file in files {
-        rename_last_path_component(&file, &opts)?;
+            for file in files {
+                rename_last_path_component(&file, &opts)?;
+            }
+        }
+        ArgParseOutcomes::QuitAndPrintUsage => print_usage(),
     }
 
     Ok(())
